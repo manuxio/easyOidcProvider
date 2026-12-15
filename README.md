@@ -21,7 +21,8 @@ core, with the enterprise plumbing already done:
 - **Tokens your API can trust offline**: RS256 JWT access tokens (one `aud` for
   your whole back end) verified via `/jwks`, or opaque tokens if you prefer.
 - **Claims from your business database**: enrich every token with the user's
-  identity in your back-office system, through one SQL query you control.
+  identity in your back-office system, through one SQL query you control —
+  required by default, optional per client.
 - **Fail closed, everywhere**: an unreachable directory or database is a
   rejection — at login *and at every refresh* — never a pass.
 
@@ -126,6 +127,14 @@ than one is on.
   exactly one row; its column aliases become claim names in every ID token
   (and JWT access token). NULL omits the claim; a reserved or undeclared
   column name is a loud refusal, never a silently dropped claim.
+  - **Per-client policy** (`extra_claims_policy` in `CLIENTS_JSON`, user
+    clients only): `required` (the default) refuses a person with no row;
+    `optional` lets them in through that client, with tokens that carry no
+    extra claim (keys absent, never `null`). An unreachable database still
+    fails closed for every client. Because the SSO session is shared, a
+    person who signed in through an `optional` client and then opens a
+    `required` one gets `access_denied` from it, and the session stays.
+    A token exchange always requires the row.
 - **TOTP second factor** (`TWO_FACTOR_ENABLED`): RFC 6238, 6 digits, ±1 step,
   replay-protected. Seeds are only ever **read** — from SQL, an LDAP
   attribute, or the Mongo credential document; enrolment stays where your
@@ -164,6 +173,12 @@ reports readiness (including MongoDB reachability when configured).
   (`large_client_header_buffers 4 32k;` in nginx): a domain user with many
   groups carries an 8–16 KB ticket in one header, and the default answers
   that with a bare 400.
+- **Logs**: JSON lines on stdout, always. Set `LOG_GELF_ENABLED=true` to send
+  a copy of every line at or above `LOG_GELF_LEVEL` to a Graylog GELF input,
+  over UDP (zlib, chunking) or TCP (reconnects, bounded queue). An unreachable
+  Graylog never blocks a login. `LOG_GELF_EXCLUDE_FIELDS` keeps fields on the
+  machine (default `memberOf`), and passwords, OTP codes, client secrets,
+  authorization headers and cookies are redacted on every output.
 - **Single instance**: the TOTP replay table and the rate limiter are
   in-process. Run one replica (or shard by username at your proxy) until you
   externalize them.
