@@ -22,9 +22,16 @@ import { ConfigError, loadConfig, type Config } from '../src/config.js';
 import { LdapUnavailableError, type LdapDirectory } from '../src/identity/ldap.js';
 import { SpnegoIdentityProvider } from '../src/identity/spnego/index.js';
 import type { Logger } from '../src/logger.js';
-import { Browser } from './helpers/browser.js';
 import { createCapturingLogger, type CapturingLogger } from './helpers/captureLogger.js';
-import { decodeJwtPayload, exchange, login, LoginRejected, tokenRequest, type LoginResult } from './helpers/flow.js';
+import {
+  authorizeOnSession,
+  decodeJwtPayload,
+  discoverFor,
+  exchange,
+  login,
+  LoginRejected,
+  tokenRequest,
+} from './helpers/flow.js';
 import { startTestServer, type TestServer } from './helpers/server.js';
 import {
   agentClient,
@@ -250,39 +257,6 @@ async function server(): Promise<Started> {
   });
   running.push(s);
   return { s, directory, capture };
-}
-
-async function discoverFor(s: TestServer, clientId: string): Promise<client.Configuration> {
-  return client.discovery(
-    new URL(s.baseUrl),
-    clientId,
-    { token_endpoint_auth_method: 'none' },
-    client.None(),
-    { execute: [client.allowInsecureRequests] },
-  );
-}
-
-/** One `/auth` hop on an existing browser session (no form expected), optionally with prompt=none. */
-async function authorizeOnSession(
-  s: TestServer,
-  config: client.Configuration,
-  browser: Browser,
-  redirectUri: string,
-  options: { scope?: string; prompt?: 'none' } = {},
-): Promise<LoginResult & { callback: URL }> {
-  const codeVerifier = client.randomPKCECodeVerifier();
-  const state = client.randomState();
-  const url = client.buildAuthorizationUrl(config, {
-    redirect_uri: redirectUri,
-    scope: options.scope ?? 'openid',
-    ...(options.prompt ? { prompt: options.prompt } : {}),
-    code_challenge: await client.calculatePKCECodeChallenge(codeVerifier),
-    code_challenge_method: 'S256',
-    state,
-  });
-  const { callbackUrl, visited } = await browser.follow(url.toString(), s.baseUrl);
-  if (!callbackUrl) throw new Error(`the authorization did not redirect back: ${visited.join(' -> ')}`);
-  return { callbackUrl, codeVerifier, state, redirectUri, browser, callback: new URL(callbackUrl) };
 }
 
 async function refresh(s: TestServer, clientId: string, refreshToken: string) {

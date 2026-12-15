@@ -28,6 +28,7 @@ import { createProvider } from './provider/index.js';
 import { createSqlDriver, type SqlDriver } from './sqlcheck/index.js';
 import { createHealthRouter } from './routes/health.js';
 import { createInteractionRouter } from './routes/interaction.js';
+import { loadBranding, setBranding } from './views/branding.js';
 import { chooseSecretStore, loadServerSecrets } from './secrets.js';
 import {
   buildTwoFactor,
@@ -82,7 +83,14 @@ export interface CreateAuthServerOptions {
 
 export async function createAuthServer(options: CreateAuthServerOptions): Promise<AuthServer> {
   const { config } = options;
-  const logger = options.logger ?? createLogger(config.logLevel);
+  const logger = options.logger ?? createLogger(config.logLevel, config.gelf);
+
+  // Before anything connects: a missing or oversized logo stops the start here,
+  // with the parameter named, instead of after Mongo is open.
+  setBranding(loadBranding(config.branding));
+  if (Object.keys(config.branding).length > 0) {
+    logger.info({ branding: Object.keys(config.branding) }, 'page branding loaded');
+  }
 
   let storage: MongoStorage | undefined;
   let adapterFactory: AdapterFactory | undefined;
@@ -180,6 +188,14 @@ export async function createAuthServer(options: CreateAuthServerOptions): Promis
     ...(sqlDriver ? { sqlDriver } : {}),
     ...(options.extraClaimsSource ? { source: options.extraClaimsSource } : {}),
   });
+  if (!extraClaims && config.clientExtraClaimsPolicy.size > 0) {
+    // Accepted, not refused: refusing would make CLAIMS_SQL_ENABLED=false
+    // impossible without rewriting CLIENTS_JSON. Said once, at startup.
+    logger.warn(
+      { optionalClients: [...config.clientExtraClaimsPolicy.keys()], reason: 'extra_claims_policy_without_claims' },
+      'extra_claims_policy is set on some clients but CLAIMS_SQL_ENABLED=false: it has no effect, nobody is looked up',
+    );
+  }
   // --- end phase 4-ter -----------------------------------------------------
 
   const provider = createProvider({

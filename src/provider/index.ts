@@ -16,9 +16,13 @@ import Provider, {
 } from 'oidc-provider';
 
 import {
+  applyExtraClaimsPolicy,
+  EXTRA_CLAIMS_MISSING_ALLOWED_EVENT,
   EXTRA_CLAIMS_REASONS,
+  extraClaimsPolicyOf,
   ExtraClaimsUserNotFound,
   type ExtraClaims,
+  type ExtraClaimsPolicy,
   type ExtraClaimsSource,
 } from '../claims/index.js';
 import { TOKEN_EXCHANGE_GRANT_TYPE, type Config, type ResourceGrant } from '../config.js';
@@ -99,6 +103,36 @@ function gateStageOf(ctx: KoaContextWithOIDC): Extract<GateStage, 'refresh' | 't
   if (grantType === 'refresh_token') return 'refresh';
   if (grantType === TOKEN_EXCHANGE_GRANT_TYPE) return 'token_exchange';
   return undefined;
+}
+
+/**
+ * 1.4.0: where in the flow an extra-claims lookup happens, for the logs. The
+ * authorization endpoint (first request and resume after the interaction),
+ * the code exchange, a refresh, a token exchange, userinfo.
+ */
+function claimsStageOf(ctx: KoaContextWithOIDC): string {
+  const route = ctx.oidc.route;
+  if (route === 'authorization' || route === 'resume') return 'authorization';
+  if (route !== 'token') return route;
+  switch (ctx.oidc.params?.grant_type) {
+    case 'authorization_code':
+      return 'code';
+    case 'refresh_token':
+      return 'refresh';
+    case TOKEN_EXCHANGE_GRANT_TYPE:
+      return 'token_exchange';
+    default:
+      return 'token';
+  }
+}
+
+/**
+ * 1.4.0: the authorization endpoint, on its first request or on the resume
+ * after an interaction. A refusal there goes back to the client's redirect URI,
+ * where `invalid_grant` is not a valid error code (RFC 6749 §4.1.2.1).
+ */
+function isAuthorizationRoute(ctx: KoaContextWithOIDC): boolean {
+  return ctx.oidc.route === 'authorization' || ctx.oidc.route === 'resume';
 }
 
 export function createProvider(options: CreateProviderOptions): Provider {
@@ -269,14 +303,21 @@ export function createProvider(options: CreateProviderOptions): Provider {
   // the koa context — the very object `als.getStore()` hands the second hook —
   // keeps the promise the plan asks for: ONE query per login and ONE per
   // refresh, no matter how many places need the values.
+  //
+  // 1.4.0: the memo keeps the RAW outcome of the lookup (the row, or the
+  // rejection), which does not depend on the client. The client's
+  // extra_claims_policy is applied after it, in claimsFor: within one request
+  // the client never changes, so findAccount and extraTokenClaims take the
+  // same decision on the same outcome.
   const perRequest = new WeakMap<object, Promise<ExtraClaims>>();
+  /** 1.4.0: requests whose "let in without a row" line is already written. */
+  const reportedMissing = new WeakSet<object>();
 
-  function claimsFor(ctx: KoaContextWithOIDC, sub: string): Promise<ExtraClaims> {
-    if (!extraClaims) return Promise.resolve({});
+  function lookupFor(ctx: KoaContextWithOIDC, sub: string): Promise<ExtraClaims> {
     const key = ctx as unknown as object;
     let pending = perRequest.get(key);
     if (!pending) {
-      pending = extraClaims.lookup(sub);
+      pending = extraClaims!.lookup(sub);
       // Nobody may see this as an unhandled rejection while the other hook is
       // still on its way to awaiting it.
       void pending.catch(() => undefined);
@@ -285,11 +326,51 @@ export function createProvider(options: CreateProviderOptions): Provider {
     return pending;
   }
 
+  /** The extra_claims_policy of the client of this request (absent = required). */
+  function policyOf(ctx: KoaContextWithOIDC): ExtraClaimsPolicy {
+    return extraClaimsPolicyOf(config.clientExtraClaimsPolicy, ctx.oidc.client?.clientId);
+  }
+
+  /**
+   * The claims this request's client gets for `sub`. Rejects exactly when the
+   * request must be refused: no row for a `required` client, or a source that
+   * could not answer (any client). An `optional` client with no row gets `{}`,
+   * and one log line per request says so.
+   */
+  async function claimsFor(ctx: KoaContextWithOIDC, sub: string): Promise<ExtraClaims> {
+    if (!extraClaims) return {};
+    const policy = policyOf(ctx);
+    const { claims, rowMissing } = await applyExtraClaimsPolicy(lookupFor(ctx, sub), policy);
+    const key = ctx as unknown as object;
+    if (rowMissing && !reportedMissing.has(key)) {
+      reportedMissing.add(key);
+      // Only the username of the person: no principal, no address, no groups.
+      log.info(
+        {
+          event: EXTRA_CLAIMS_MISSING_ALLOWED_EVENT,
+          username: sub,
+          clientId: ctx.oidc.client?.clientId,
+          stage: claimsStageOf(ctx),
+          reason: EXTRA_CLAIMS_REASONS.userNotFoundAllowed,
+          policy,
+        },
+        'access granted without extra claims: no row for this account, the client allows it',
+      );
+    }
+    return claims;
+  }
+
   /**
    * Turns a claims-lookup failure into the decided answer.
    *
-   *   no row   the account is not tied to a back-office user: invalid_grant, and
-   *            the whole grant chain goes — exactly like a gate saying no;
+   *   no row   the account is not tied to a back-office user, and the client's
+   *            extra_claims_policy is `required` (claimsFor lets the
+   *            `optional` ones through): invalid_grant, and the whole grant
+   *            chain goes — exactly like a gate saying no. On the
+   *            authorization endpoint (1.4.0) it is access_denied on the
+   *            redirect URI instead, with nothing to revoke: that is a session
+   *            opened through an `optional` client being reused by a
+   *            `required` one, and the session itself is kept;
    *   silent   database unreachable, in error, past the deadline, ambiguous, or
    *            shaped differently from the startup declaration:
    *            temporarily_unavailable, chain INTACT.
@@ -320,7 +401,9 @@ export function createProvider(options: CreateProviderOptions): Provider {
         username: sub,
         clientId: ctx.oidc.client?.clientId,
         route: ctx.oidc.route,
+        stage: claimsStageOf(ctx),
         reason,
+        policy: policyOf(ctx),
         grantId,
         revoked,
         err: error instanceof Error ? { name: error.name, message: error.message } : error,
@@ -330,9 +413,15 @@ export function createProvider(options: CreateProviderOptions): Provider {
         : 'token refused: the extra claims could not be read (fail closed, chain intact)',
     );
 
-    throw notFound
-      ? new errors.InvalidGrant(reason)
-      : new TemporarilyUnavailable('the account could not be verified; try again later');
+    if (!notFound) {
+      throw new TemporarilyUnavailable('the account could not be verified; try again later');
+    }
+    if (isAuthorizationRoute(ctx)) {
+      throw new errors.AccessDenied(
+        'this account is not linked to an application user, which this client requires',
+      );
+    }
+    throw new errors.InvalidGrant(reason);
   }
   /**
    * THE ENFORCEMENT POINT.

@@ -113,9 +113,12 @@ export function createSqlClaimsSource(options: SqlClaimsSourceOptions): ExtraCla
       }
 
       if (rows.length === 0) {
-        log.warn(
+        // A fact about the account, not yet a decision: the caller knows the
+        // client, and with it whether the row is required (it logs the refusal
+        // at warn) or optional (it logs the access let in), 1.4.0.
+        log.info(
           { username, reason: EXTRA_CLAIMS_REASONS.userNotFound, durationMs: Date.now() - startedAt },
-          'no back-office row for this account: refusing, the token would carry no back-office identity',
+          'no back-office row for this account',
         );
         throw new ExtraClaimsUserNotFound(
           username,

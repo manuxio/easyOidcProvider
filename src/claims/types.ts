@@ -23,6 +23,13 @@
  *                    temporarily_unavailable, chain INTACT — an outage of ours
  *                    must never log the whole floor out for good.
  *   NULL value       that one claim is omitted. Not `null`, not `""`: absent.
+ *
+ * 1.4.0 — per-client policy (`extra_claims_policy` in CLIENTS_JSON). A user
+ * client may declare the row `optional`: then, and only for the "zero rows"
+ * case, the person gets in with tokens that carry NO extra claim (keys absent,
+ * never null). Every other client stays `required`, the default, and keeps the
+ * refusal above. "Database silent" fails closed for every client, optional
+ * ones included: "could not answer" is never "no row".
  */
 
 /** Claim name → value, exactly as the row came back (minus the NULL columns). */
@@ -71,6 +78,11 @@ export const EXTRA_CLAIMS_REASONS = {
   reservedName: 'claims_reserved_name',
   /** A column came back that the startup analysis of the query did not predict. */
   undeclaredColumn: 'claims_undeclared_column',
+  /**
+   * 1.4.0: zero rows, and the client declares `extra_claims_policy: optional`:
+   * not a refusal, the person gets in without extra claims.
+   */
+  userNotFoundAllowed: 'claims_user_not_found_allowed',
 } as const;
 
 export type ExtraClaimsReason =
@@ -126,3 +138,19 @@ export class ExtraClaimsUnavailable extends Error {
     this.reason = reason;
   }
 }
+
+// --- 1.4.0: per-client policy ------------------------------------------------
+
+/**
+ * Values of `extra_claims_policy` in CLIENTS_JSON. `required` is the default
+ * (and the behaviour of every release before 1.4.0); `optional` lets a person
+ * with no row in through that client, without extra claims.
+ */
+export const EXTRA_CLAIMS_POLICIES = ['required', 'optional'] as const;
+
+export type ExtraClaimsPolicy = (typeof EXTRA_CLAIMS_POLICIES)[number];
+
+export const DEFAULT_EXTRA_CLAIMS_POLICY: ExtraClaimsPolicy = 'required';
+
+/** The `event` field of the log line written for every access let in without a row. */
+export const EXTRA_CLAIMS_MISSING_ALLOWED_EVENT = 'extra_claims_missing_allowed';

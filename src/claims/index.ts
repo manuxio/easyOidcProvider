@@ -18,6 +18,7 @@ export * from './types.js';
 export { RESERVED_CLAIM_NAMES, isReservedClaimName, assertClaimNameAllowed } from './reserved.js';
 export { parseClaimNames } from './selectList.js';
 export { createSqlClaimsSource, CLAIMS_QUERY_PARAMETER } from './sqlClaimsSource.js';
+export { applyExtraClaimsPolicy, extraClaimsPolicyOf, type ResolvedExtraClaims } from './policy.js';
 
 export interface BuildExtraClaimsOptions {
   /**
@@ -47,10 +48,19 @@ export function buildExtraClaims(
 
   const source = options.source ?? buildSqlSource(config, logger, options);
 
+  const optionalClients = [...config.clientExtraClaimsPolicy]
+    .filter(([, policy]) => policy === 'optional')
+    .map(([clientId]) => clientId);
   logger.info(
-    { source: source.name, claims: source.claimNames, timeoutMs: config.sqlGroupCheck.timeoutMs },
+    {
+      source: source.name,
+      claims: source.claimNames,
+      timeoutMs: config.sqlGroupCheck.timeoutMs,
+      optionalClients,
+    },
     'extra token claims enabled: every id token — and every JWT access token when API_AUDIENCE is set — '
-    + 'carries these claims, by server policy, whatever the client asks for',
+    + 'carries these claims, by server policy, whatever the client asks for; a person with no row is refused, '
+    + 'except on the optionalClients (extra_claims_policy optional), where they get in without these claims',
   );
 
   return source;

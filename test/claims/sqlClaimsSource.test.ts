@@ -252,6 +252,8 @@ describe('the other outcomes, as types', () => {
       'claims_source_unavailable',
       'claims_undeclared_column',
       'claims_user_not_found',
+      // 1.4.0: zero rows on a client with extra_claims_policy optional.
+      'claims_user_not_found_allowed',
     ]);
   });
 

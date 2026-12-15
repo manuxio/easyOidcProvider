@@ -7,7 +7,7 @@ import { config as loadDotenv } from 'dotenv';
 
 import { createAuthServer } from './app.js';
 import { ConfigError, loadConfig } from './config.js';
-import { createLogger } from './logger.js';
+import { closeLogger, createLogger } from './logger.js';
 
 loadDotenv({ quiet: true });
 
@@ -29,7 +29,7 @@ async function main(): Promise<void> {
     throw error;
   }
 
-  const logger = createLogger(config.logLevel);
+  const logger = createLogger(config.logLevel, config.gelf);
   const server = await createAuthServer({ config, logger });
   const http = createServer(server.app);
 
@@ -37,10 +37,11 @@ async function main(): Promise<void> {
     logger.info({ signal }, 'shutting down');
     http.close(() => {
       void server.close().then(
-        () => process.exit(0),
+        // The GELF output (when on) gets its short grace before the exit.
+        () => closeLogger(logger).then(() => process.exit(0)),
         (error: unknown) => {
           logger.error({ err: error }, 'error while closing');
-          process.exit(1);
+          void closeLogger(logger).then(() => process.exit(1));
         },
       );
     });

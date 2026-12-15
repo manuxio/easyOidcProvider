@@ -16,7 +16,14 @@
 import { Router, type Request, type Response } from 'express';
 import type Provider from 'oidc-provider';
 
-import { ExtraClaimsUserNotFound, type ExtraClaimsSource } from '../claims/index.js';
+import {
+  applyExtraClaimsPolicy,
+  EXTRA_CLAIMS_MISSING_ALLOWED_EVENT,
+  EXTRA_CLAIMS_REASONS,
+  extraClaimsPolicyOf,
+  ExtraClaimsUserNotFound,
+  type ExtraClaimsSource,
+} from '../claims/index.js';
 import type { Config } from '../config.js';
 import { runAccountGates, type AccountGate } from '../gates/index.js';
 import {
@@ -260,9 +267,27 @@ export function createInteractionRouter(options: InteractionRouterOptions): Rout
     // The claims themselves are read again by the provider when it mints the
     // tokens; this call is here for the refusal, which at login has to be a
     // page in Italian rather than an `invalid_grant` on the token endpoint.
+    // 1.4.0: through the client's extra_claims_policy, the same decision the
+    // provider takes later (src/claims/policy.ts): an `optional` client lets a
+    // person with no row in, a source that cannot answer refuses everywhere.
     if (extraClaims) {
+      const policy = extraClaimsPolicyOf(config.clientExtraClaimsPolicy, clientId);
       try {
-        await extraClaims.lookup(username);
+        const { rowMissing } = await applyExtraClaimsPolicy(extraClaims.lookup(username), policy);
+        if (rowMissing) {
+          // Only the username of the person: no principal, no address, no groups.
+          log.info(
+            {
+              event: EXTRA_CLAIMS_MISSING_ALLOWED_EVENT,
+              username,
+              clientId,
+              stage: 'login',
+              reason: EXTRA_CLAIMS_REASONS.userNotFoundAllowed,
+              policy,
+            },
+            'access granted without extra claims: no row for this account, the client allows it',
+          );
+        }
       } catch (error) {
         const notFound = error instanceof ExtraClaimsUserNotFound;
         const reason: ChallengeReason = notFound
@@ -277,6 +302,7 @@ export function createInteractionRouter(options: InteractionRouterOptions): Rout
               ? 'claims_user_not_found'
               : (error as { reason?: string }).reason ?? 'claims_source_unavailable',
             shownAs: reason,
+            policy,
           },
           notFound
             ? 'login rejected: this account has no row in the back office'

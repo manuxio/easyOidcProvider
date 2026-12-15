@@ -9,6 +9,7 @@
  * raises a ConfigError listing every offending parameter by name. The process
  * entry point turns that into an exit(1) with the parameter names in the log.
  */
+import { EXTRA_CLAIMS_POLICIES, type ExtraClaimsPolicy } from './claims/types.js';
 import { isPasswordScheme, PASSWORD_SCHEMES, type PasswordScheme } from './identity/database/passwords.js';
 
 export type IdentityProviderName = 'dev-stub' | 'spnego' | 'database';
@@ -197,6 +198,35 @@ export interface SqlGroupCheckConfig {
  * and the TOTP seed use, because there is one customer database and there
  * should be one pool.
  */
+/** 1.4.0: the levels a GELF threshold may name (pino's, without `silent`). */
+export const GELF_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace'] as const;
+export const GELF_PROTOCOLS = ['udp', 'tcp'] as const;
+export type GelfProtocol = (typeof GELF_PROTOCOLS)[number];
+
+/**
+ * 1.4.0: the optional copy of the log sent to Graylog (src/logging/gelf.ts).
+ * Off by default; stdout is the primary output either way.
+ */
+export interface GelfConfig {
+  enabled: boolean;
+  /** GRAYLOG_HOST: required when enabled. */
+  host?: string;
+  port: number;
+  protocol: GelfProtocol;
+  /** LOG_GELF_LEVEL: the lowest level sent to Graylog; defaults to LOG_LEVEL. */
+  level: string;
+  /** GRAYLOG_FACILITY: the `facility` field. */
+  facility: string;
+  /** GRAYLOG_SOURCE: the `host` field; absent = the container's hostname. */
+  source?: string;
+  /**
+   * LOG_GELF_EXCLUDE_FIELDS: top-level fields that never leave the machine
+   * (stdout keeps them). Default `memberOf`: a person's AD groups are not
+   * needed to follow a login in Graylog. Set to empty to send everything.
+   */
+  excludeFields: string[];
+}
+
 export interface ExtraClaimsConfig {
   enabled: boolean;
   /**
@@ -267,6 +297,57 @@ export interface LoginRateLimitConfig {
 
 // --- end phase 4-bis ---------------------------------------------------------
 
+/**
+ * Look of the pages this server renders (login, SSO-only, error). Every field is
+ * optional: an empty block keeps the neutral built-in look. Files are paths
+ * inside the container; they are read once at start-up and inlined as data URIs,
+ * so the pages still load nothing from outside.
+ */
+export interface BrandingConfig {
+  /** BRAND_NAME: organisation name, shown as the logo's alt text and in the title. */
+  name?: string;
+  /** BRAND_LOGO_FILE: logo for light backgrounds (png, jpg, svg, webp). */
+  logoFile?: string;
+  /** BRAND_LOGO_DARK_FILE: logo for the dark colour scheme; falls back to logoFile. */
+  logoDarkFile?: string;
+  /** BRAND_ICON_FILE: browser tab icon (png, svg, ico). */
+  iconFile?: string;
+  /** BRAND_ACCENT_COLOR: #rrggbb of the main button, the focus ring and the card's top rule. */
+  accentColor?: string;
+  /** BRAND_ACCENT_TEXT_COLOR: #rrggbb of the text on the accent colour. */
+  accentTextColor?: string;
+  /** BRAND_FOOTER_TEXT: one line under the form. */
+  footerText?: string;
+}
+
+/** The only colour syntax admitted: the value lands inside a <style> block. */
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+
+function optionalHexColor(env: Env, name: string, problems: string[]): string | undefined {
+  const value = trimmed(env, name);
+  if (value === undefined) return undefined;
+  if (!HEX_COLOR.test(value)) {
+    problems.push(`${name} must be a #rrggbb colour (got "${value}")`);
+    return undefined;
+  }
+  return value;
+}
+
+function parseBranding(env: Env, problems: string[]): BrandingConfig {
+  const fields: BrandingConfig = {
+    name: trimmed(env, 'BRAND_NAME'),
+    logoFile: trimmed(env, 'BRAND_LOGO_FILE'),
+    logoDarkFile: trimmed(env, 'BRAND_LOGO_DARK_FILE'),
+    iconFile: trimmed(env, 'BRAND_ICON_FILE'),
+    accentColor: optionalHexColor(env, 'BRAND_ACCENT_COLOR', problems),
+    accentTextColor: optionalHexColor(env, 'BRAND_ACCENT_TEXT_COLOR', problems),
+    footerText: trimmed(env, 'BRAND_FOOTER_TEXT'),
+  };
+  return Object.fromEntries(
+    Object.entries(fields).filter(([, value]) => value !== undefined),
+  ) as BrandingConfig;
+}
+
 export interface Config {
   /** Single source of the public name. Never derived from the incoming request. */
   issuerUrl: string;
@@ -316,6 +397,15 @@ export interface Config {
    */
   clientRequiredGroups: ReadonlyMap<string, readonly string[]>;
 
+  /**
+   * 1.4.0: client_id → its `extra_claims_policy`, for the user clients that
+   * declare `optional` (a person with no row in the claims source gets in
+   * through that client, without extra claims). A client absent from the map
+   * is `required`, the default. Kept here because oidc-provider strips unknown
+   * client metadata, like `clientRequiredGroups`.
+   */
+  clientExtraClaimsPolicy: ReadonlyMap<string, ExtraClaimsPolicy>;
+
   accessTokenTtl: number;
   refreshTokenTtl: number;
 
@@ -357,6 +447,12 @@ export interface Config {
   twoFactor: TwoFactorConfig;
   loginRateLimit: LoginRateLimitConfig;
   // --- end phase 4-bis -----------------------------------------------------
+
+  /** Look of the rendered pages; empty = neutral built-in look. */
+  branding: BrandingConfig;
+
+  /** 1.4.0: the optional GELF copy of the log. */
+  gelf: GelfConfig;
 }
 
 export class ConfigError extends Error {
@@ -433,6 +529,49 @@ function optionalBoolean(
   if (['0', 'false', 'no', 'off'].includes(lowered)) return false;
   problems.push(`${name} must be a boolean (true/false), got ${JSON.stringify(value)}`);
   return fallback;
+}
+
+/** 1.4.0: LOG_GELF_ENABLED and the GRAYLOG_* parameters. */
+function parseGelf(env: Env, logLevel: string, problems: string[]): GelfConfig {
+  const enabled = optionalBoolean(env, 'LOG_GELF_ENABLED', false, problems);
+  const host = trimmed(env, 'GRAYLOG_HOST');
+  if (enabled && host === undefined) {
+    problems.push('GRAYLOG_HOST is required when LOG_GELF_ENABLED=true');
+  }
+  const port = optionalInteger(env, 'GRAYLOG_PORT', 12201, problems);
+  if (port > 65535) problems.push(`GRAYLOG_PORT must be between 1 and 65535, got ${port}`);
+
+  const protocolRaw = (trimmed(env, 'GRAYLOG_PROTOCOL') ?? 'udp').toLowerCase();
+  if (!(GELF_PROTOCOLS as readonly string[]).includes(protocolRaw)) {
+    problems.push(`GRAYLOG_PROTOCOL must be one of ${GELF_PROTOCOLS.join('|')}, got ${JSON.stringify(protocolRaw)}`);
+  }
+
+  const levelRaw = trimmed(env, 'LOG_GELF_LEVEL');
+  const level = (levelRaw ?? logLevel).toLowerCase();
+  if (enabled && !(GELF_LEVELS as readonly string[]).includes(level)) {
+    problems.push(
+      `${levelRaw === undefined ? 'LOG_LEVEL (the default of LOG_GELF_LEVEL)' : 'LOG_GELF_LEVEL'} must be one of `
+      + `${GELF_LEVELS.join('|')} when LOG_GELF_ENABLED=true, got ${JSON.stringify(level)}`,
+    );
+  }
+
+  // Unset = the default; set, even empty, = exactly that list.
+  const excludeRaw = env.LOG_GELF_EXCLUDE_FIELDS;
+  const excludeFields = excludeRaw === undefined
+    ? ['memberOf']
+    : excludeRaw.split(',').map((field) => field.trim()).filter((field) => field !== '');
+
+  const source = trimmed(env, 'GRAYLOG_SOURCE');
+  return {
+    enabled,
+    ...(host === undefined ? {} : { host }),
+    port,
+    protocol: protocolRaw as GelfProtocol,
+    level,
+    facility: trimmed(env, 'GRAYLOG_FACILITY') ?? 'auth-server',
+    ...(source === undefined ? {} : { source }),
+    excludeFields,
+  };
 }
 
 function parseJson(env: Env, name: string, problems: string[]): unknown {
@@ -1017,6 +1156,7 @@ interface ParsedClients {
   clients: ClientConfig[];
   tokenExchange: Map<string, TokenExchangeRule[]>;
   clientRequiredGroups: Map<string, readonly string[]>;
+  clientExtraClaimsPolicy: Map<string, ExtraClaimsPolicy>;
 }
 
 /** The CLIENTS_JSON field that restricts a user client to members of some AD groups. */
@@ -1054,6 +1194,38 @@ function parseRequiredLdapGroups(
   return value.map((group) => (group as string).trim());
 }
 
+/**
+ * 1.4.0: the CLIENTS_JSON field that says whether a person needs a row in the
+ * extra claims source to get tokens for that user client.
+ */
+export const EXTRA_CLAIMS_POLICY_FIELD = 'extra_claims_policy';
+
+/**
+ * Every CLIENTS_JSON field that is ours rather than oidc-provider's. They are
+ * removed from the metadata handed to oidc-provider (which would strip them
+ * anyway) and kept in their own Config maps.
+ */
+const OWN_USER_CLIENT_FIELDS = [REQUIRED_LDAP_GROUPS_FIELD, EXTRA_CLAIMS_POLICY_FIELD] as const;
+
+/**
+ * `extra_claims_policy` of a user client: exactly one of EXTRA_CLAIMS_POLICIES.
+ * Returns it, or undefined after pushing the problem.
+ */
+function parseExtraClaimsPolicy(
+  value: unknown,
+  where: string,
+  problems: string[],
+): ExtraClaimsPolicy | undefined {
+  if (typeof value === 'string' && (EXTRA_CLAIMS_POLICIES as readonly string[]).includes(value)) {
+    return value as ExtraClaimsPolicy;
+  }
+  problems.push(
+    `${where}.${EXTRA_CLAIMS_POLICY_FIELD} must be one of ${EXTRA_CLAIMS_POLICIES.map((p) => JSON.stringify(p)).join(', ')}, `
+    + `got ${JSON.stringify(value)}`,
+  );
+  return undefined;
+}
+
 function parseClients(
   env: Env,
   problems: string[],
@@ -1064,16 +1236,17 @@ function parseClients(
   const resourceScopes: readonly ResourceScopeConfig[] = resources;
   const tokenExchange = new Map<string, TokenExchangeRule[]>();
   const clientRequiredGroups = new Map<string, readonly string[]>();
+  const clientExtraClaimsPolicy = new Map<string, ExtraClaimsPolicy>();
   const parsed = parseJson(env, 'CLIENTS_JSON', problems);
   if (parsed === undefined) {
     if (!problems.some((p) => p.startsWith('CLIENTS_JSON'))) {
       problems.push('CLIENTS_JSON is required (JSON array of client registrations)');
     }
-    return { clients: [], tokenExchange, clientRequiredGroups };
+    return { clients: [], tokenExchange, clientRequiredGroups, clientExtraClaimsPolicy };
   }
   if (!Array.isArray(parsed) || parsed.length === 0) {
     problems.push('CLIENTS_JSON must be a non-empty JSON array');
-    return { clients: [], tokenExchange, clientRequiredGroups };
+    return { clients: [], tokenExchange, clientRequiredGroups, clientExtraClaimsPolicy };
   }
 
   // Every declared client id, for subject.client_ids of the exchange rules.
@@ -1109,6 +1282,21 @@ function parseClients(
       problems.push(
         `${where}.${REQUIRED_LDAP_GROUPS_FIELD} is only allowed on a user client (redirect_uris): `
         + 'a machine-to-machine or token exchange client has no person to check',
+      );
+      return;
+    }
+    // 1.4.0: the same rule for the extra claims policy, `required` included.
+    // A machine has no person and no row to look up; a token exchange always
+    // needs the row (an authority delegated downstream without the claims
+    // source's identity is something nobody asked for), so the field there
+    // can only be a misreading of the configuration.
+    if (
+      candidate[EXTRA_CLAIMS_POLICY_FIELD] !== undefined
+      && (isMachineClient(candidate) || isExchangeClient(candidate))
+    ) {
+      problems.push(
+        `${where}.${EXTRA_CLAIMS_POLICY_FIELD} is only allowed on a user client (redirect_uris): `
+        + 'a machine-to-machine client has no person, and a token exchange always requires the row',
       );
       return;
     }
@@ -1169,8 +1357,9 @@ function parseClients(
       }
     }
     // --- per-client LDAP group restriction (1.3.0) -------------------------
+    let groups: readonly string[] | undefined;
     if (candidate[REQUIRED_LDAP_GROUPS_FIELD] !== undefined) {
-      const groups = parseRequiredLdapGroups(candidate[REQUIRED_LDAP_GROUPS_FIELD], where, problems);
+      groups = parseRequiredLdapGroups(candidate[REQUIRED_LDAP_GROUPS_FIELD], where, problems);
       if (groups === undefined) return;
       if (!GROUP_AWARE_IDENTITY_PROVIDERS.includes(identityProvider)) {
         problems.push(
@@ -1180,17 +1369,29 @@ function parseClients(
         );
         return;
       }
-      // oidc-provider would strip it anyway; the groups live in
-      // Config.clientRequiredGroups, read by the client_ldap_group gate.
-      const { [REQUIRED_LDAP_GROUPS_FIELD]: _groups, ...metadata } = candidate;
-      clients.push(metadata as unknown as ClientConfig);
-      clientRequiredGroups.set(candidate.client_id as string, groups);
-      return;
     }
     // --- end per-client LDAP group restriction -----------------------------
-    clients.push(candidate as unknown as ClientConfig);
+    // --- per-client extra claims policy (1.4.0) ----------------------------
+    let policy: ExtraClaimsPolicy | undefined;
+    if (candidate[EXTRA_CLAIMS_POLICY_FIELD] !== undefined) {
+      policy = parseExtraClaimsPolicy(candidate[EXTRA_CLAIMS_POLICY_FIELD], where, problems);
+      if (policy === undefined) return;
+    }
+    // --- end per-client extra claims policy --------------------------------
+
+    // A client may carry both fields (a webmail restricted to a group AND
+    // open to people with no row), so they are stripped together, once.
+    // oidc-provider would strip them anyway; they live in their Config maps.
+    const metadata = Object.fromEntries(
+      Object.entries(candidate).filter(([key]) => !(OWN_USER_CLIENT_FIELDS as readonly string[]).includes(key)),
+    );
+    clients.push(metadata as unknown as ClientConfig);
+    const clientId = candidate.client_id as string;
+    if (groups !== undefined) clientRequiredGroups.set(clientId, groups);
+    // Only `optional` is stored: absent from the map means `required`.
+    if (policy === 'optional') clientExtraClaimsPolicy.set(clientId, policy);
   });
-  return { clients, tokenExchange, clientRequiredGroups };
+  return { clients, tokenExchange, clientRequiredGroups, clientExtraClaimsPolicy };
 }
 
 function parseDevStubUsers(
@@ -1527,6 +1728,7 @@ export function loadConfig(env: Env = process.env): Config {
     clients: (parsedClients = parseClients(env, problems, apiAudience, resources, identityProvider)).clients,
     tokenExchange: parsedClients.tokenExchange,
     clientRequiredGroups: parsedClients.clientRequiredGroups,
+    clientExtraClaimsPolicy: parsedClients.clientExtraClaimsPolicy,
 
     accessTokenTtl: optionalInteger(env, 'ACCESS_TOKEN_TTL', 3600, problems),
     refreshTokenTtl: optionalInteger(env, 'REFRESH_TOKEN_TTL', 43200, problems),
@@ -1602,6 +1804,9 @@ export function loadConfig(env: Env = process.env): Config {
       lockoutSeconds: optionalInteger(env, 'FORM_LOCKOUT_SECONDS', 300, problems),
     },
     // --- end phase 4-bis --------------------------------------------------
+
+    branding: parseBranding(env, problems),
+    gelf: parseGelf(env, trimmed(env, 'LOG_LEVEL') ?? 'info', problems),
   };
 
   if (problems.length > 0) {
